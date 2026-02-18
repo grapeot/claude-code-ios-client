@@ -81,3 +81,12 @@
 5. **guard 静默返回**：`guard condition else { return }` 在 UI 操作中若不给用户反馈，会让人误以为按钮无效。应在入口处检查并弹 Alert，或在 guard 时设置可被展示的 error 状态。
 
 6. **REST API 与 iOS Codable 的 key 约定**：服务端 Pydantic 默认输出 snake_case，而 Swift Codable 默认期望属性名与 JSON key 完全一致。iOS 客户端从 OpenCode 沿用 camelCase，服务端需显式输出 camelCase（如 `MessageWithPartsResponse` + `model_dump(by_alias=True)`）或 iOS 需 `CodingKeys` 映射。
+
+---
+
+## Security Audit (2026-02-17)
+
+- `.env` 已加入 .gitignore，未出现在 git 历史中
+- 无硬编码 API key、token、password；均从环境变量或 Keychain 读取
+- 无敏感信息日志泄露
+- CORS `allow_origins=["*"]`：适用于本地/LAN 代理；若公网部署需收紧
