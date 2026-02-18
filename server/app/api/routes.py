@@ -102,13 +102,23 @@ async def delete_session(session_id: str) -> dict[str, str]:
     return {"status": "deleted"}
 
 
-@router.get("/session/{session_id}/message", response_model=list[MessageWithParts])
-async def get_messages(session_id: str) -> list[MessageWithParts]:
+@router.get("/session/{session_id}/message")
+async def get_messages(session_id: str):
+    """Return messages in camelCase for iOS client compatibility."""
     assert session_manager is not None
     session = await session_manager.get_session(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
-    return await session_manager.get_messages(session_id)
+    messages = await session_manager.get_messages(session_id)
+    from fastapi.responses import JSONResponse
+    from ..models.schemas import MessageWithPartsResponse
+
+    response_data = [
+        MessageWithPartsResponse.from_message_with_parts(m).model_dump(mode="json", by_alias=True)
+        for m in messages
+    ]
+    logger.debug("[API] get_messages: session=%s count=%d", session_id[:8], len(response_data))
+    return JSONResponse(content=response_data)
 
 
 @router.post("/session/{session_id}/prompt_async", status_code=204)

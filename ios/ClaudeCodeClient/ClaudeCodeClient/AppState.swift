@@ -16,6 +16,21 @@ final class AppState {
         category: "AppState"
     )
 
+    private static func formatDecodingError(_ error: DecodingError) -> String {
+        switch error {
+        case .keyNotFound(let key, let context):
+            return "keyNotFound(\(key.stringValue)) path=\(context.codingPath.map(\.stringValue).joined(separator: "."))"
+        case .valueNotFound(let type, let context):
+            return "valueNotFound(\(type)) path=\(context.codingPath.map(\.stringValue).joined(separator: "."))"
+        case .typeMismatch(let type, let context):
+            return "typeMismatch(\(type)) path=\(context.codingPath.map(\.stringValue).joined(separator: "."))"
+        case .dataCorrupted(let context):
+            return "dataCorrupted path=\(context.codingPath.map(\.stringValue).joined(separator: "."))"
+        @unknown default:
+            return "unknown"
+        }
+    }
+
     struct ServerURLInfo {
         let raw: String
         let normalized: String?
@@ -568,7 +583,8 @@ final class AppState {
             partsByMessage = Dictionary(uniqueKeysWithValues: messages.map { ($0.info.id, $0.parts) })
             streamingDraftMessageIDs.subtract(loadedMessageIDs)
         } catch let error as DecodingError {
-            Self.logger.error("loadMessages decode failed: session=\(sessionID, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+            let detail = Self.formatDecodingError(error)
+            Self.logger.error("loadMessages decode failed: session=\(sessionID, privacy: .public) error=\(error.localizedDescription, privacy: .public) detail=\(detail, privacy: .public)")
         } catch {
             connectionError = error.localizedDescription
             Self.logger.error("loadMessages failed: session=\(sessionID, privacy: .public) error=\(error.localizedDescription, privacy: .public)")

@@ -89,16 +89,28 @@ def test_send_message():
 
 
 def test_get_messages():
+    """GET /session/{id}/message returns camelCase for iOS client compatibility."""
     with TestClient(app) as client:
         create_response = client.post("/session", json={"title": "Test"})
         session_id = create_response.json()["id"]
-        
+
         client.post(f"/session/{session_id}/prompt_async", json={"text": "Hello"})
-        
+
         response = client.get(f"/session/{session_id}/message")
         assert response.status_code == 200
         data = response.json()
         assert len(data) >= 1
+        # Verify camelCase keys for iOS decode
+        first = data[0]
+        assert "info" in first and "parts" in first
+        info = first["info"]
+        assert "sessionID" in info
+        assert "parentID" in info
+        assert "time" in info and "created" in info["time"]
+        if first["parts"]:
+            part = first["parts"][0]
+            assert "messageID" in part
+            assert "sessionID" in part
 
 
 def test_abort_session():

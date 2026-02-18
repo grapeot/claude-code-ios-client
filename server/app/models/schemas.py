@@ -1,6 +1,14 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Any
 from enum import Enum
+
+
+def _parse_model_str(s: str | None) -> tuple[str | None, str | None]:
+    """Parse 'provider/modelID' into (providerID, modelID)."""
+    if not s or "/" not in s:
+        return ("anthropic", s) if s else (None, None)
+    parts = s.split("/", 1)
+    return (parts[0] or None, parts[1] or None)
 
 
 class SessionStatusType(str, Enum):
@@ -18,6 +26,91 @@ class TimeInfo(BaseModel):
     created: int
     updated: int
     completed: int | None = None
+
+
+# --- iOS-compatible response models (camelCase for GET /session/{id}/message) ---
+
+class MessageInfoResponse(BaseModel):
+    """Message info in camelCase for iOS client."""
+
+    id: str
+    session_id: str = Field(serialization_alias="sessionID")
+    role: str
+    parent_id: str | None = Field(default=None, serialization_alias="parentID")
+    provider_id: str | None = Field(default=None, serialization_alias="providerID")
+    model_id: str | None = Field(default=None, serialization_alias="modelID")
+    model: dict[str, str] | None = None  # { providerID, modelID } when present
+    error: dict[str, Any] | None = None  # { name, data: { message } } when present
+    time: dict[str, int | None]  # { created, completed }
+    finish: str | None = None
+    tokens: dict[str, Any] | None = None
+    cost: float | None = None
+
+    @classmethod
+    def from_message(cls, m: "Message") -> "MessageInfoResponse":
+        provider_id, model_id = _parse_model_str(m.model)
+        time_dict: dict[str, int | None] = {"created": m.time.created, "completed": m.time.completed}
+        error_dict = None
+        if m.error:
+            error_dict = {"name": "Error", "data": {"message": m.error}}
+        model_dict = None
+        if provider_id and model_id:
+            model_dict = {"providerID": provider_id, "modelID": model_id}
+        return cls(
+            id=m.id,
+            session_id=m.session_id,
+            role=m.role.value,
+            parent_id=m.parent_id,
+            provider_id=provider_id,
+            model_id=model_id,
+            model=model_dict,
+            error=error_dict,
+            time=time_dict,
+            cost=m.cost,
+        )
+
+
+class PartResponse(BaseModel):
+    """Part in camelCase for iOS client."""
+
+    id: str
+    message_id: str = Field(serialization_alias="messageID")
+    session_id: str = Field(serialization_alias="sessionID")
+    type: str
+    text: str | None = None
+    tool: str | None = None
+    call_id: str | None = Field(default=None, serialization_alias="callID")
+    state: dict[str, Any] | str | None = None
+    metadata: dict[str, Any] | None = None
+    files: list[dict[str, Any]] | None = None
+
+    @classmethod
+    def from_part(cls, p: "Part") -> "PartResponse":
+        return cls(
+            id=p.id,
+            message_id=p.message_id,
+            session_id=p.session_id,
+            type=p.type.value,
+            text=p.text,
+            tool=p.tool,
+            call_id=p.call_id,
+            state=p.state,
+            metadata=p.metadata,
+        )
+
+
+class MessageWithPartsResponse(BaseModel):
+    """MessageWithParts in camelCase for iOS client."""
+
+    info: MessageInfoResponse
+    parts: list[PartResponse]
+
+    @classmethod
+    def from_message_with_parts(cls, m: "MessageWithParts") -> "MessageWithPartsResponse":
+        return cls(
+            info=MessageInfoResponse.from_message(m.info),
+            parts=[PartResponse.from_part(p) for p in m.parts],
+        )
 
 
 class SessionSummary(BaseModel):
