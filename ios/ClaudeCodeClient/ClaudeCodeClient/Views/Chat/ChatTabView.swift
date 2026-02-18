@@ -1,0 +1,488 @@
+//
+//  ChatTabView.swift
+//  OpenCodeClient
+//
+
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+private extension ModelPreset {
+    var compactLabel: String {
+        switch modelID {
+        case "gpt-5.2": return "GPT"
+        case "gpt-5.3-codex-spark": return "Spark"
+        case "anthropic/claude-opus-4-6": return "Opus"
+        case "glm-5": return "GLM"
+        default:
+            return displayName
+        }
+    }
+}
+
+private enum MessageGroupItem: Identifiable {
+    case user(MessageWithParts)
+    case assistantMerged([MessageWithParts])
+
+    var id: String {
+        switch self {
+        case .user(let m): return "user-\(m.info.id)"
+        case .assistantMerged(let msgs): return "assistant-\(msgs.map(\.info.id).joined(separator: "-"))"
+        }
+    }
+}
+
+struct ChatTabView: View {
+    @Bindable var state: AppState
+    var showSettingsInToolbar: Bool = false
+    var onSettingsTap: (() -> Void)?
+    @State private var inputText = ""
+    @State private var isSending = false
+    @State private var isSyncingDraft = false
+    @State private var showSessionList = false
+    @State private var showRenameAlert = false
+    @State private var renameText = ""
+    @State private var recorder = AudioRecorder()
+    @State private var isRecording = false
+    @State private var isTranscribing = false
+    @State private var speechError: String?
+    @State private var showNotConnectedAlert = false
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    private var useCompactModelLabels: Bool {
+#if canImport(UIKit)
+        return UIDevice.current.userInterfaceIdiom == .phone
+#else
+        return false
+#endif
+    }
+
+    private var useGridCards: Bool { sizeClass == .regular }
+
+    private var currentPermissions: [PendingPermission] {
+        state.pendingPermissions.filter { $0.sessionID == state.currentSessionID }
+    }
+
+    /// 合并同一 assistant turn 的连续 step-only 消息，使 tool 卡片在一个 grid 内连续显示
+    private var messageGroups: [MessageGroupItem] {
+        var result: [MessageGroupItem] = []
+        var i = 0
+        while i < state.messages.count {
+            let msg = state.messages[i]
+            if msg.info.isUser {
+                result.append(.user(msg))
+                i += 1
+                continue
+            }
+            var assistantBatch: [MessageWithParts] = []
+            while i < state.messages.count {
+                let m = state.messages[i]
+                if m.info.isUser { break }
+                assistantBatch.append(m)
+                i += 1
+                if m.parts.contains(where: { $0.isText }) { break }
+            }
+            if !assistantBatch.isEmpty {
+                result.append(.assistantMerged(assistantBatch))
+            }
+        }
+        return result
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack {
+                    HStack(spacing: 12) {
+                        Button {
+                            showSessionList = true
+                        } label: {
+                            Image(systemName: "list.bullet.circle.fill")
+                                .font(.title3)
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundColor(.accentColor)
+                        }
+                        Button {
+                            renameText = state.currentSession?.title ?? ""
+                            showRenameAlert = true
+                        } label: {
+                            Image(systemName: "pencil.circle.fill")
+                                .font(.title3)
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundColor(.accentColor)
+                        }
+                        Button {
+                            Task { await state.summarizeSession() }
+                        } label: {
+                            Image(systemName: "rectangle.compress.vertical")
+                                .font(.title3)
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundColor(.accentColor)
+                        }
+                        .help("Compact session（压缩历史，避免 token 超限）")
+                        Button {
+                            if state.isConnected {
+                                Task { await state.createSession() }
+                            } else {
+                                showNotConnectedAlert = true
+                            }
+                        } label: {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.title3)
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundColor(.accentColor)
+                        }
+                    }
+                    Spacer()
+                    HStack(spacing: 6) {
+                        ForEach(Array(state.modelPresets.enumerated()), id: \.element.id) { index, preset in
+                            Button {
+                                state.setSelectedModelIndex(index)
+                            } label: {
+                                Text(useCompactModelLabels ? preset.compactLabel : preset.displayName)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        state.selectedModelIndex == index
+                                            ? AnyShapeStyle(Color.accentColor.gradient)
+                                            : AnyShapeStyle(Color(.systemGray5))
+                                    )
+                                    .foregroundColor(state.selectedModelIndex == index ? .white : .secondary)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        ContextUsageButton(state: state)
+                        if showSettingsInToolbar, let onSettingsTap {
+                            Button {
+                                onSettingsTap()
+                            } label: {
+                                Image(systemName: "gear")
+                                    .font(.title3)
+                                    .symbolRenderingMode(.hierarchical)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            if useGridCards {
+                                LazyVGrid(
+                                    columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3),
+                                    alignment: .leading,
+                                    spacing: 10
+                                ) {
+                                    ForEach(currentPermissions) { perm in
+                                        PermissionCardView(permission: perm) { approved in
+                                            Task { await state.respondPermission(perm, approved: approved) }
+                                        }
+                                    }
+                                }
+                            } else {
+                                ForEach(currentPermissions) { perm in
+                                    PermissionCardView(permission: perm) { approved in
+                                        Task { await state.respondPermission(perm, approved: approved) }
+                                    }
+                                }
+                            }
+                        if messageGroups.isEmpty {
+                            emptySessionStateView
+                        } else {
+                            ForEach(messageGroups) { group in
+                                switch group {
+                                case .user(let msg):
+                                    MessageRowView(message: msg, state: state, streamingPart: nil)
+                                case .assistantMerged(let msgs):
+                                    let merged = MessageWithParts(info: msgs.first!.info, parts: msgs.flatMap(\.parts))
+                                    MessageRowView(
+                                        message: merged,
+                                        state: state,
+                                        streamingPart: nil
+                                    )
+                                }
+                            }
+                        }
+                        if let streamingPart = state.streamingReasoningPart {
+                            StreamingReasoningView(part: streamingPart, state: state)
+                                .padding(.top, 6)
+                        }
+                            Color.clear
+                                .frame(height: 1)
+                                .id("bottom")
+                        }
+                        .padding()
+                    }
+                    .scrollDismissesKeyboard(.immediately)
+                    .onChange(of: scrollAnchor) { _, _ in
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    }
+                }
+
+                Divider()
+                HStack(alignment: .bottom, spacing: 10) {
+                    TextField("Ask anything...", text: $inputText, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .lineLimit(3...8)
+                        .submitLabel(.send)
+                        .onSubmit {
+                            sendCurrentInput()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color(.systemGray6))
+                        .clipShape(RoundedRectangle(cornerRadius: 20))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 20)
+                                .stroke(Color(.systemGray4), lineWidth: 0.5)
+                        )
+
+                    VStack(spacing: 8) {
+                        Button {
+                            Task { await toggleRecording() }
+                        } label: {
+                            if isTranscribing {
+                                ProgressView()
+                                    .scaleEffect(0.8)
+                            } else {
+                                Image(systemName: isRecording ? "mic.circle.fill" : "mic.circle")
+                                    .font(.title)
+                                    .symbolRenderingMode(.hierarchical)
+                                    .foregroundStyle(isRecording ? .red : .secondary)
+                            }
+                        }
+                        .disabled(isSending || isTranscribing)
+
+                        Button {
+                            sendCurrentInput()
+                        } label: {
+                            if isSending {
+                                ProgressView()
+                                    .scaleEffect(0.8)
+                            } else {
+                                Image(systemName: "arrow.up.circle.fill")
+                                    .font(.title)
+                                    .symbolRenderingMode(.hierarchical)
+                                    .foregroundColor(.accentColor)
+                            }
+                        }
+                        .keyboardShortcut(.return, modifiers: [])
+                        .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSending || isRecording || isTranscribing)
+
+                        if state.isBusy {
+                            Button {
+                                Task { await state.abortSession() }
+                            } label: {
+                                Image(systemName: "stop.circle.fill")
+                                    .font(.title)
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(.bar)
+            }
+            .navigationTitle(state.currentSession?.title ?? "Chat")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if let status = state.currentSessionStatus {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(statusColor(status))
+                                .frame(width: 6, height: 6)
+                            Text(statusLabel(status))
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showSessionList) {
+                SessionListView(state: state)
+            }
+            .alert("发送失败", isPresented: Binding(
+                get: { state.sendError != nil },
+                set: { if !$0 { state.sendError = nil } }
+            )) {
+                Button("确定") { state.sendError = nil }
+            }             message: {
+                if let error = state.sendError {
+                    Text(error)
+                }
+            }
+            .alert("重命名 Session", isPresented: $showRenameAlert) {
+                TextField("标题", text: $renameText)
+                Button("取消", role: .cancel) { showRenameAlert = false }
+                Button("确定") {
+                    guard let id = state.currentSessionID else { return }
+                    Task { await state.updateSessionTitle(sessionID: id, title: renameText) }
+                    showRenameAlert = false
+                }
+            } message: {
+                Text("输入新标题")
+            }
+            .alert("Speech Recognition", isPresented: Binding(
+                get: { speechError != nil },
+                set: { if !$0 { speechError = nil } }
+            )) {
+                Button("OK") { speechError = nil }
+            } message: {
+                Text(speechError ?? "")
+            }
+            .alert("无法创建", isPresented: $showNotConnectedAlert) {
+                Button("确定", role: .cancel) {}
+            } message: {
+                Text("请先在 Settings 中连接服务器（Test Connection）")
+            }
+            .onAppear {
+                syncDraftFromState(sessionID: state.currentSessionID)
+            }
+            .onChange(of: state.currentSessionID) { oldID, newID in
+                state.setDraftText(inputText, for: oldID)
+                syncDraftFromState(sessionID: newID)
+            }
+            .onChange(of: inputText) { _, newValue in
+                guard !isSyncingDraft else { return }
+                state.setDraftText(newValue, for: state.currentSessionID)
+            }
+        }
+    }
+
+    private func syncDraftFromState(sessionID: String?) {
+        isSyncingDraft = true
+        inputText = state.draftText(for: sessionID)
+        isSyncingDraft = false
+    }
+
+    private func sendCurrentInput() {
+        guard !isSending else { return }
+        let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+
+        inputText = ""
+        isSending = true
+        Task {
+            let success = await state.sendMessage(text)
+            isSending = false
+            if !success {
+                inputText = text
+            }
+        }
+    }
+
+    private func toggleRecording() async {
+        if isRecording {
+            guard let url = recorder.stop() else {
+                isRecording = false
+                return
+            }
+            isRecording = false
+            isTranscribing = true
+            defer { isTranscribing = false }
+            do {
+                let transcript = try await state.transcribeAudio(audioFileURL: url)
+                let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    if inputText.isEmpty {
+                        inputText = cleaned
+                    } else {
+                        inputText += " " + cleaned
+                    }
+                }
+            } catch {
+                speechError = error.localizedDescription
+            }
+        } else {
+            let token = state.aiBuilderToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if token.isEmpty {
+                speechError = "语音识别未配置：请先到 Settings -> Speech Recognition 设置 AI Builder Token，并点击 Test Connection。"
+                return
+            }
+            if state.isTestingAIBuilderConnection {
+                speechError = "AI Builder 正在测试连接，请稍候。"
+                return
+            }
+            guard state.aiBuilderConnectionOK else {
+                speechError = "AI Builder 连接未通过测试：请先到 Settings -> Speech Recognition 点击 Test Connection，确认 OK 后再录音。"
+                return
+            }
+
+            let allowed = await recorder.requestPermission()
+            guard allowed else {
+                speechError = "Microphone permission denied"
+                return
+            }
+            do {
+                try recorder.start()
+                isRecording = true
+            } catch {
+                speechError = error.localizedDescription
+            }
+        }
+    }
+
+    /// 内容变化时用于触发自动滚动
+    private var scrollAnchor: String {
+        let perm = state.pendingPermissions.filter { $0.sessionID == state.currentSessionID }.count
+        let msg = state.messages.map { "\($0.info.id)-\($0.parts.count)" }.joined(separator: "|")
+        let stream = state.streamingPartTexts
+            .map { "\($0.key)=\($0.value.count)" }
+            .sorted()
+            .joined(separator: "|")
+        return "\(perm)-\(msg)-\(stream)"
+    }
+
+    private var isCurrentSessionBusy: Bool {
+        guard let status = state.currentSessionStatus else { return false }
+        return status.type == "busy" || status.type == "retry"
+    }
+
+    @ViewBuilder
+    private var emptySessionStateView: some View {
+        if state.currentSessionID == nil {
+            Text("请选择一个 Session")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.top, 20)
+        } else if isCurrentSessionBusy {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("Session 正在运行中，消息尚未可见，正在刷新中…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 18)
+        } else {
+            Text("暂无消息")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.top, 20)
+        }
+    }
+
+    private func statusColor(_ status: SessionStatus) -> Color {
+        switch status.type {
+        case "busy": return .blue
+        case "error": return .red
+        default: return .green
+        }
+    }
+
+    private func statusLabel(_ status: SessionStatus) -> String {
+        switch status.type {
+        case "busy": return "Busy"
+        case "retry": return "Retrying..."
+        default: return "Idle"
+        }
+    }
+}

@@ -1,0 +1,201 @@
+//
+//  ContentView.swift
+//  OpenCodeClient
+//
+
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+struct ContentView: View {
+    @State private var state = AppState()
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var showSettingsSheet = false
+
+    /// iPad / Vision Pro：左右分栏，无 Tab Bar
+    private var useSplitLayout: Bool { sizeClass == .regular }
+
+    private var themeColorScheme: ColorScheme? {
+        switch state.themePreference {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
+    }
+
+    private var filePreviewSheetItem: Binding<FilePathWrapper?> {
+        Binding(
+            get: {
+                // 仅在 iPhone / compact 时使用 sheet 预览；iPad 在中间栏内联预览。
+                guard !useSplitLayout else { return nil }
+                return state.fileToOpenInFilesTab.map { FilePathWrapper(path: $0) }
+            },
+            set: { newValue, _ in
+                state.fileToOpenInFilesTab = newValue?.path
+                if newValue == nil, !useSplitLayout {
+                    state.selectedTab = 0
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var rootLayout: some View {
+        if useSplitLayout {
+            splitLayout
+        } else {
+            tabLayout
+        }
+    }
+
+    var body: some View {
+        rootLayout
+        .task {
+            await state.refresh()
+            if state.isConnected {
+                state.connectSSE()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            Task {
+                await state.refresh()
+                if state.isConnected {
+                    state.connectSSE()
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            state.disconnectSSE()
+        }
+        .preferredColorScheme(themeColorScheme)
+        .onChange(of: sizeClass) { _, newValue in
+            // iPhone → iPad 或 split layout 切换时，将 sheet 预览迁移到中间栏预览。
+            if newValue == .regular, let p = state.fileToOpenInFilesTab {
+                state.previewFilePath = p
+                state.fileToOpenInFilesTab = nil
+            }
+        }
+        .onChange(of: state.selectedTab) { oldTab, newTab in
+            if oldTab == 2 && newTab != 2 {
+                Task { await state.refresh() }
+            }
+        }
+        .sheet(item: filePreviewSheetItem) { wrapper in
+            NavigationStack {
+                FileContentView(state: state, filePath: wrapper.path)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") {
+                                state.fileToOpenInFilesTab = nil
+                                if !useSplitLayout { state.selectedTab = 0 }
+                            }
+                        }
+                    }
+            }
+        }
+        .sheet(isPresented: $showSettingsSheet, onDismiss: {
+            Task { await state.refresh() }
+        }) {
+            NavigationStack {
+                SettingsTabView(state: state)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { showSettingsSheet = false }
+                        }
+                    }
+            }
+        }
+    }
+
+    /// iPhone：Tab Bar 三 Tab
+    private var tabLayout: some View {
+        TabView(selection: Binding(
+            get: { state.selectedTab },
+            set: { state.selectedTab = $0 }
+        )) {
+            ChatTabView(state: state)
+                .tabItem { Label("Chat", systemImage: "bubble.left.and.bubble.right") }
+                .tag(0)
+
+            FilesTabView(state: state)
+                .tabItem { Label("Files", systemImage: "folder") }
+                .tag(1)
+
+            SettingsTabView(state: state)
+                .tabItem { Label("Settings", systemImage: "gear") }
+                .tag(2)
+        }
+    }
+
+    /// iPad / Vision Pro：左右分栏，左 Files 右 Chat，Settings 为 toolbar 按钮
+    private var splitLayout: some View {
+        GeometryReader { geo in
+            let total = geo.size.width
+            let sidebarIdeal = total / 6
+            let paneIdeal = (total - sidebarIdeal) / 2
+
+            let sidebarMin = min(sidebarIdeal, total * 0.10)
+            let sidebarMax = max(sidebarIdeal, total * 0.33)
+
+            let paneMin = min(paneIdeal, total * 0.25)
+            let paneMax = max(paneIdeal, total * 0.70)
+
+            NavigationSplitView {
+                SplitSidebarView(state: state)
+                    .navigationSplitViewColumnWidth(min: sidebarMin, ideal: sidebarIdeal, max: sidebarMax)
+            } content: {
+                PreviewColumnView(state: state)
+                    .navigationSplitViewColumnWidth(min: paneMin, ideal: paneIdeal, max: paneMax)
+            } detail: {
+                ChatTabView(state: state, showSettingsInToolbar: true, onSettingsTap: { showSettingsSheet = true })
+                    .navigationSplitViewColumnWidth(min: paneMin, ideal: paneIdeal, max: paneMax)
+            }
+            .navigationSplitViewStyle(.balanced)
+        }
+    }
+}
+
+private struct FilePathWrapper: Identifiable {
+    let path: String
+    var id: String { path }
+}
+
+private struct PreviewColumnView: View {
+    @Bindable var state: AppState
+    @State private var reloadToken = UUID()
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let path = state.previewFilePath, !path.isEmpty {
+                    FileContentView(state: state, filePath: path)
+                        .id("\(path)|\(reloadToken.uuidString)")
+                } else {
+                    ContentUnavailableView(
+                        "选择文件预览",
+                        systemImage: "doc.text.magnifyingglass",
+                        description: Text("在左侧 Workspace 选择文件，或在 Chat 的 tool/patch 卡片中点“打开文件”。")
+                    )
+                    .navigationTitle("Preview")
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        reloadToken = UUID()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled((state.previewFilePath ?? "").isEmpty)
+                    .help("刷新预览")
+                }
+            }
+        }
+    }
+}
+
+#Preview {
+    ContentView()
+}

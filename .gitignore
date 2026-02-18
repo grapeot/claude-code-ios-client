@@ -1,0 +1,50 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+
+# Environment
+.env
+.env.local
+*.env
+!.env.example
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs
+*.log
+
+# Temp
+tmp_*
+*.tmp
+*.temp
+
+# iOS
+*.xcuserstate
+*.xcuserdatad
+xcuserdata/
+DerivedData/
+*.ipa
+*.dSYM.zip
+*.dSYM
+build/
+
+# Server database
+*.db
+*.sqlite
+*.sqlite3
+
+# External SDK (for code reading only; use pip install claude-agent-sdk)
+claude-agent-sdk-python/
